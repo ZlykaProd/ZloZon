@@ -6,7 +6,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 load_dotenv()
 
@@ -34,7 +34,10 @@ async def load_products():
 
 intents = discord.Intents.default()
 intents.members = True
+intents.invites = True
 bot = commands.Bot(command_prefix="!", intents=intents)
+PURCHASE_COOLDOWN = 180
+_invite_cache = {}
 
 
 def money(value: int) -> str:
@@ -87,6 +90,194 @@ async def manager_check(interaction: discord.Interaction) -> bool:
     return True
 
 
+
+async def get_balance(user_id: int) -> int:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT balance FROM cashback WHERE user_id=?", (user_id,))
+        row = await cur.fetchone()
+    return int(row[0]) if row else 0
+
+async def change_balance(user_id: int, amount: int, reason: str, actor_id: int | None = None):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("INSERT OR IGNORE INTO cashback(user_id,balance) VALUES(?,0)", (user_id,))
+        await db.execute("UPDATE cashback SET balance=MAX(0,balance+?) WHERE user_id=?", (amount,user_id))
+        await db.execute("INSERT INTO cashback_log(user_id,amount,reason,actor_id,created_at) VALUES(?,?,?,?,?)",
+                         (user_id,amount,reason,actor_id,datetime.now(timezone.utc).isoformat()))
+        await db.commit()
+    return await get_balance(user_id)
+
+async def send_ref_log(guild: discord.Guild, text: str):
+    async with aiosqlite.connect(DB_PATH) as db:
+        channel_id = await get_setting(db, f"ref_log:{guild.id}")
+    if channel_id:
+        channel = guild.get_channel(int(channel_id))
+        if channel:
+            try: await channel.send(text)
+            except discord.HTTPException: pass
+
+async def refresh_voice_stats(guild: discord.Guild):
+    async with aiosqlite.connect(DB_PATH) as db:
+        member_voice = await get_setting(db, f"stat_voice:{guild.id}")
+        sales_voice = await get_setting(db, f"statsell_voice:{guild.id}")
+        cur = await db.execute("SELECT COUNT(*) FROM member_history WHERE guild_id=?", (guild.id,))
+        members = (await cur.fetchone())[0]
+        cur = await db.execute("SELECT COUNT(*) FROM orders WHERE guild_id=? AND status='closed'", (guild.id,))
+        sales = (await cur.fetchone())[0]
+    for cid, name in ((member_voice, f"Участники: {members}"), (sales_voice, f"Сделки: {sales}")):
+        if cid:
+            ch = guild.get_channel(int(cid))
+            if isinstance(ch, discord.VoiceChannel) and ch.name != name:
+                try: await ch.edit(name=name, reason="Статистика ZloZon")
+                except discord.HTTPException: pass
+
+class ReferralPanel(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+    @discord.ui.button(label="Получить реферальную ссылку", style=discord.ButtonStyle.success, emoji="🔗", custom_id="zlozon:ref_link")
+    async def make_link(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.guild:
+            await interaction.response.send_message("Используй кнопку на сервере.", ephemeral=True); return
+        try:
+            invite = await interaction.channel.create_invite(max_age=0, max_uses=0, unique=True, reason=f"Реферал {interaction.user.id}")
+            async with aiosqlite.connect(DB_PATH) as db:
+                await db.execute("INSERT OR REPLACE INTO referral_invites(code,guild_id,inviter_id,created_at) VALUES(?,?,?,?)",
+                                 (invite.code,interaction.guild.id,interaction.user.id,datetime.now(timezone.utc).isoformat()))
+                await db.commit()
+            await interaction.response.send_message(f"Твоя ссылка: {invite.url}\nЗа каждого нового участника, который зайдёт по ней, начислим **100 кешбека**.", ephemeral=True)
+        except discord.HTTPException:
+            await interaction.response.send_message("Не удалось создать приглашение. Проверь право «Создавать приглашения». ", ephemeral=True)
+
+class CheckBalanceView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Проверить баланс", style=discord.ButtonStyle.primary, emoji="💰", custom_id="zlozon:check_balance")
+    async def check_balance(self, interaction: discord.Interaction, button: discord.ui.Button):
+        balance = await get_balance(interaction.user.id)
+        await interaction.response.send_message(
+            f"💰 Баланс {interaction.user.mention}: **{money(balance)} кешбека**",
+            ephemeral=True,
+        )
+
+
+class CashbackProductSelect(discord.ui.Select):
+    def __init__(self, products):
+        options = [discord.SelectOption(label=x[1][:100], description=f"{money(x[2])} кешбека"[:100], value=str(x[0])) for x in products[:25]]
+        super().__init__(placeholder="Выбери товар за кешбек…", options=options, custom_id="zlozon:cashback_product_select")
+        self.products = products
+
+    async def callback(self, interaction: discord.Interaction):
+        item = next(x for x in self.products if x[0] == int(self.values[0]))
+        await interaction.response.send_modal(CashbackBuyModal(item))
+
+
+class CashbackShopView(discord.ui.View):
+    def __init__(self, products):
+        super().__init__(timeout=None)
+        if products:
+            self.add_item(CashbackProductSelect(products))
+
+
+class CashbackBuyModal(discord.ui.Modal):
+    def __init__(self, product):
+        super().__init__(title="Количество товара за кешбек")
+        self.product = product
+        self.qty = discord.ui.TextInput(label="Количество", placeholder="1", min_length=1, max_length=2)
+        self.add_item(self.qty)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            qty = int(str(self.qty.value))
+            if not 1 <= qty <= 99:
+                raise ValueError
+        except ValueError:
+            await interaction.response.send_message("Укажи число от 1 до 99.", ephemeral=True)
+            return
+        total = int(self.product[2]) * qty
+        embed = discord.Embed(title="Проверь покупку за кешбек • ZloZon", color=discord.Color.purple())
+        embed.add_field(name="Товар", value=self.product[1], inline=True)
+        embed.add_field(name="Количество", value=str(qty), inline=True)
+        embed.add_field(name="Итого", value=f"**{money(total)} кешбека**", inline=False)
+        embed.add_field(name="Твой баланс", value=f"{money(await get_balance(interaction.user.id))} кешбека", inline=False)
+        await interaction.response.send_message(embed=embed, view=ConfirmCashbackOrderView(self.product, qty), ephemeral=True)
+
+
+class ConfirmCashbackOrderView(discord.ui.View):
+    def __init__(self, product, quantity):
+        super().__init__(timeout=180)
+        self.product = product
+        self.quantity = quantity
+
+    @discord.ui.button(label="Подтвердить покупку", style=discord.ButtonStyle.success, emoji="🛒")
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
+        total = int(self.product[2]) * self.quantity
+        now = datetime.now(timezone.utc)
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute("SELECT last_purchase FROM purchase_cooldowns WHERE user_id=?", (interaction.user.id,))
+            last = await cur.fetchone()
+            if last:
+                elapsed = (now - datetime.fromisoformat(last[0])).total_seconds()
+                if elapsed < PURCHASE_COOLDOWN:
+                    await interaction.followup.send(f"Подожди {int(PURCHASE_COOLDOWN-elapsed)} сек. перед следующей покупкой.", ephemeral=True)
+                    return
+            cur = await db.execute("SELECT balance FROM cashback WHERE user_id=?", (interaction.user.id,))
+            row = await cur.fetchone()
+            balance = int(row[0]) if row else 0
+            if balance < total:
+                await interaction.followup.send(f"Не хватает кешбека. Баланс: {money(balance)}, нужно: {money(total)}.", ephemeral=True)
+                return
+            await db.execute("UPDATE cashback SET balance=balance-? WHERE user_id=?", (total, interaction.user.id))
+            await db.execute("INSERT INTO purchase_cooldowns(user_id,last_purchase) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET last_purchase=excluded.last_purchase", (interaction.user.id, now.isoformat()))
+            cur = await db.execute("INSERT INTO orders(user_id,username,product,quantity,price,created_at,guild_id,status,cashback_cost) VALUES(?,?,?,?,?,?,?,'open',?)", (interaction.user.id, str(interaction.user), self.product[1], self.quantity, str(total), now.isoformat(), interaction.guild_id, total))
+            order_id = cur.lastrowid
+            order_channel = await get_setting(db, "order_channel")
+            await db.commit()
+        await interaction.edit_original_response(content=f"✅ Заявка за кешбек №{order_id} отправлена. Списано {money(total)} кешбека.", embed=None, view=None)
+        if order_channel:
+            channel = bot.get_channel(int(order_channel))
+            if channel:
+                embed = discord.Embed(title=f"🎟️ Заказ за кешбек №{order_id}", description=f"Покупатель: {interaction.user.mention}\nТовар: **{self.product[1]}** × {self.quantity}\nСписано: **{money(total)} кешбека**", color=discord.Color.purple())
+                try:
+                    await channel.send(embed=embed, view=CloseOrderView(order_id, interaction.user.id, 0))
+                except discord.HTTPException:
+                    pass
+
+class CloseOrderView(discord.ui.View):
+    def __init__(self, order_id: int, buyer_id: int, cash_price: int):
+        super().__init__(timeout=None); self.order_id=order_id; self.buyer_id=buyer_id; self.cash_price=cash_price
+    @discord.ui.button(label="Закрыть сделку",style=discord.ButtonStyle.success,emoji="✅")
+    async def close(self,interaction:discord.Interaction,button:discord.ui.Button):
+        if not is_manager(interaction):
+            await interaction.response.send_message("Только модератор может закрыть сделку.",ephemeral=True); return
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur=await db.execute("SELECT status,user_id,price,guild_id,cashback_cost FROM orders WHERE id=?",(self.order_id,)); row=await cur.fetchone()
+            if not row or row[0]=='closed':
+                await interaction.response.send_message("Сделка уже закрыта или не найдена.",ephemeral=True); return
+            cashback=int(str(row[2]).replace('.','')) if str(row[2]).replace('.','').isdigit() else 0
+            cashback_percent = 3
+            buyer = interaction.guild.get_member(int(row[1])) if interaction.guild else None
+            if buyer:
+                role_ids = [role.id for role in buyer.roles]
+                if role_ids:
+                    placeholders = ",".join("?" for _ in role_ids)
+                    rate_cur = await db.execute(
+                        f"SELECT MAX(percent) FROM role_cashback WHERE role_id IN ({placeholders})",
+                        role_ids,
+                    )
+                    rate_row = await rate_cur.fetchone()
+                    if rate_row and rate_row[0] is not None:
+                        cashback_percent = max(0, min(8, int(rate_row[0])))
+            reward=(cashback*cashback_percent)//100 if int(row[4] or 0)==0 else 0
+            await db.execute("UPDATE orders SET status='closed',closed_at=? WHERE id=?",(datetime.now(timezone.utc).isoformat(),self.order_id))
+            await db.commit()
+        if reward:
+            bal=await change_balance(int(row[1]),reward,f"{cashback_percent}% кешбек за сделку №{self.order_id}",interaction.user.id)
+            await send_ref_log(interaction.guild,f"💸 {interaction.user.mention} закрыл сделку №{self.order_id}. Начислено <@{row[1]}> **{money(reward)} кешбека ({cashback_percent}%)**. Баланс: {money(bal)}")
+        await refresh_voice_stats(interaction.guild)
+        button.disabled=True
+        await interaction.response.edit_message(content=f"✅ Сделка №{self.order_id} закрыта."+(f" Начислено {money(reward)} кешбека." if reward else ""),view=self)
+
 class ProductSelect(discord.ui.Select):
     def __init__(self, products):
         options = [
@@ -126,7 +317,9 @@ class QuantityModal(discord.ui.Modal):
             max_length=2,
             required=True,
         )
+        self.promo = discord.ui.TextInput(label="Промокод (необязательно)", placeholder="Можно оставить пустым", required=False, max_length=40)
         self.add_item(self.quantity)
+        self.add_item(self.promo)
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
@@ -150,40 +343,63 @@ class QuantityModal(discord.ui.Modal):
         embed.set_footer(text="Нажмите «Подтвердить заказ», чтобы отправить заявку.")
         await interaction.response.send_message(
             embed=embed,
-            view=ConfirmOrderView(product, qty),
+            view=ConfirmOrderView(product, qty, str(self.promo.value).strip()),
             ephemeral=True,
         )
 
 
 class ConfirmOrderView(discord.ui.View):
-    def __init__(self, product: dict, quantity: int):
+    def __init__(self, product: dict, quantity: int, promo_code: str = ""):
         super().__init__(timeout=180)
         self.product = product
         self.quantity = quantity
+        self.promo_code = promo_code
 
     @discord.ui.button(label="Подтвердить заказ", style=discord.ButtonStyle.success, emoji="🛒")
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
         product = self.product
-        total = product["price"] * self.quantity
+        subtotal = product["price"] * self.quantity
+        promo_discount = 0
+        promo_name = ""
+        if self.promo_code:
+            async with aiosqlite.connect(DB_PATH) as db:
+                cur = await db.execute("SELECT discount, expires_at FROM promo_codes WHERE name=? COLLATE NOCASE", (self.promo_code,))
+                promo = await cur.fetchone()
+            if promo and datetime.fromisoformat(promo[1]) > datetime.now(timezone.utc):
+                promo_discount = int(promo[0])
+                promo_name = self.promo_code
+        total = max(0, subtotal * (100 - promo_discount) // 100)
         price_text = f'{money(product["price"])} за количество ({product["pack"]})'
         total_text = money(total)
 
         order_id = None
         async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute("SELECT last_purchase FROM purchase_cooldowns WHERE user_id=?", (interaction.user.id,))
+            last = await cur.fetchone()
+            now = datetime.now(timezone.utc)
+            if last:
+                elapsed = (now - datetime.fromisoformat(last[0])).total_seconds()
+                if elapsed < PURCHASE_COOLDOWN:
+                    await interaction.followup.send(f"Подожди {int(PURCHASE_COOLDOWN-elapsed)} сек. перед следующей покупкой.", ephemeral=True)
+                    return
+            await db.execute("INSERT INTO purchase_cooldowns(user_id,last_purchase) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET last_purchase=excluded.last_purchase", (interaction.user.id, now.isoformat()))
             cur = await db.execute(
-                """INSERT INTO orders(user_id, username, product, quantity, price, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
+                """INSERT INTO orders(user_id, username, product, quantity, price, created_at, guild_id, status, cashback_cost)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 'open', 0)""",
                 (
                     interaction.user.id,
                     str(interaction.user),
                     product["name"],
                     self.quantity,
                     total_text,
-                    datetime.now(timezone.utc).isoformat(),
+                    now.isoformat(),
+                    interaction.guild_id,
                 ),
             )
             order_id = cur.lastrowid
+            if promo_name:
+                await db.execute("INSERT INTO order_promos(order_id,code,discount) VALUES(?,?,?)", (order_id, promo_name, promo_discount))
             await db.commit()
             order_channel = await get_setting(db, "order_channel")
 
@@ -196,6 +412,9 @@ class ConfirmOrderView(discord.ui.View):
         embed.add_field(name="Товар", value=product["name"], inline=True)
         embed.add_field(name="Количество", value=str(self.quantity), inline=True)
         embed.add_field(name="Цена", value=price_text, inline=False)
+        if promo_discount:
+            embed.add_field(name="Промокод", value=f"{promo_name} (-{promo_discount}%)", inline=True)
+            embed.add_field(name="До скидки", value=money(subtotal), inline=True)
         embed.add_field(name="Итого", value=total_text, inline=False)
 
         sent_to_channel = False
@@ -208,7 +427,7 @@ class ConfirmOrderView(discord.ui.View):
                     channel = None
             if channel and hasattr(channel, "send"):
                 try:
-                    await channel.send(embed=embed)
+                    await channel.send(embed=embed, view=CloseOrderView(order_id, interaction.user.id, total))
                     sent_to_channel = True
                 except discord.HTTPException:
                     pass
@@ -304,6 +523,15 @@ class ReviewModal(discord.ui.Modal):
         embed.add_field(name="Что купили", value=str(self.product.value), inline=False)
         embed.add_field(name="Комментарий", value=str(self.comment.value), inline=False)
 
+        async with aiosqlite.connect(DB_PATH) as db:
+            forum_id = await get_setting(db, f"review_forum:{interaction.guild_id}")
+        if forum_id:
+            forum = interaction.guild.get_channel(int(forum_id)) if interaction.guild else None
+            if isinstance(forum, discord.ForumChannel):
+                try:
+                    await forum.create_thread(name=f"{str(interaction.user)[:70]} • {'⭐'*self.stars}", content=f"Отзыв №{review_id}", embeds=[embed])
+                except discord.HTTPException as exc:
+                    print(f"Не удалось опубликовать отзыв на форум: {exc}")
         dm_message = await owner_dm(embed)
         if dm_message:
             async with aiosqlite.connect(DB_PATH) as db:
@@ -382,20 +610,71 @@ class BuyPanelView(discord.ui.View):
 
 
 @bot.event
+async def on_invite_create(invite: discord.Invite):
+    if invite.guild:
+        try:
+            invites = await invite.guild.invites()
+            _invite_cache[invite.guild.id] = {i.code: (i.uses or 0) for i in invites}
+        except discord.HTTPException:
+            pass
+
+
+@bot.event
+async def on_invite_delete(invite: discord.Invite):
+    if invite.guild:
+        try:
+            invites = await invite.guild.invites()
+            _invite_cache[invite.guild.id] = {i.code: (i.uses or 0) for i in invites}
+        except discord.HTTPException:
+            pass
+
+
+@bot.event
 async def on_member_join(member: discord.Member):
     async with aiosqlite.connect(DB_PATH) as db:
         role_id = await get_setting(db, f"autorole:{member.guild.id}")
-    if not role_id:
-        return
-    role = member.guild.get_role(int(role_id))
-    if role is None:
-        return
+        hi_id = await get_setting(db, f"hi_channel:{member.guild.id}")
+        await db.execute("INSERT OR IGNORE INTO member_history(guild_id,user_id,joined_at) VALUES(?,?,?)",(member.guild.id,member.id,datetime.now(timezone.utc).isoformat()))
+        await db.commit()
+    if role_id:
+        role = member.guild.get_role(int(role_id))
+        if role:
+            try: await member.add_roles(role, reason="Автоматическая роль ZloZon")
+            except discord.HTTPException: pass
+    inviter_id=None; used_code=None
     try:
-        await member.add_roles(role, reason="Автоматическая роль ZloZon")
-    except discord.Forbidden:
-        print(f"Нет прав выдать автороль {role_id} участнику {member.id}")
+        current=await member.guild.invites(); old=_invite_cache.get(member.guild.id,{})
+        for inv in current:
+            if inv.uses and inv.uses > old.get(inv.code,0): used_code=inv.code; break
+        _invite_cache[member.guild.id]={i.code:i.uses or 0 for i in current}
+        if used_code:
+            async with aiosqlite.connect(DB_PATH) as db:
+                cur=await db.execute("SELECT inviter_id FROM referral_invites WHERE code=?",(used_code,)); row=await cur.fetchone()
+                if row: inviter_id=int(row[0])
     except discord.HTTPException as exc:
-        print(f"Ошибка выдачи автороли участнику {member.id}: {exc}")
+        print(f"Не удалось определить использованное приглашение на {member.guild.id}: {exc}. Проверь право Manage Server / Manage Guild у бота.")
+    if inviter_id and inviter_id != member.id:
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur=await db.execute("SELECT 1 FROM referral_rewards WHERE invited_id=?",(member.id,)); exists=await cur.fetchone()
+            if not exists:
+                await db.execute("INSERT INTO referral_rewards(inviter_id,invited_id,guild_id,created_at) VALUES(?,?,?,?)",(inviter_id,member.id,member.guild.id,datetime.now(timezone.utc).isoformat()))
+                await db.commit(); balance=await change_balance(inviter_id,5000,f"Реферал {member.id}")
+                await send_ref_log(member.guild,f"🔗 Новый реферал: <@{inviter_id}> пригласил {member.mention}. Начислено **5 000 кешбека**. Баланс: {money(balance)}")
+    if hi_id:
+        ch=member.guild.get_channel(int(hi_id))
+        if ch:
+            ref=f"Приглашение: `{used_code or 'не определено'}`\nПригласил: {f'<@{inviter_id}>' if inviter_id else 'не определён'}"
+            await ch.send(f"👋 Добро пожаловать, {member.mention}!\nДата: <t:{int(datetime.now(timezone.utc).timestamp())}:F>\n{ref}")
+    await refresh_voice_stats(member.guild)
+
+@bot.event
+async def on_member_remove(member: discord.Member):
+    async with aiosqlite.connect(DB_PATH) as db:
+        bye_id=await get_setting(db,f"bb_channel:{member.guild.id}")
+    if bye_id:
+        ch=member.guild.get_channel(int(bye_id))
+        if ch:
+            await ch.send(f"🚪 **{member}** покинул сервер.\nДата: <t:{int(datetime.now(timezone.utc).timestamp())}:F>")
 
 
 @bot.event
@@ -459,14 +738,63 @@ async def on_ready():
             "INSERT OR IGNORE INTO review_claims(user_id, claimed_at) "
             "SELECT user_id, created_at FROM reviews"
         )
+        await db.execute("CREATE TABLE IF NOT EXISTS cashback(user_id INTEGER PRIMARY KEY,balance INTEGER NOT NULL DEFAULT 0)")
+        await db.execute("CREATE TABLE IF NOT EXISTS cashback_log(id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER,amount INTEGER,reason TEXT,actor_id INTEGER,created_at TEXT)")
+        await db.execute("CREATE TABLE IF NOT EXISTS cashback_products(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT UNIQUE,price INTEGER NOT NULL)")
+        await db.execute("CREATE TABLE IF NOT EXISTS role_cashback(role_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, percent INTEGER NOT NULL CHECK(percent BETWEEN 0 AND 8))")
+        await db.execute("CREATE TABLE IF NOT EXISTS referral_invites(code TEXT PRIMARY KEY,guild_id INTEGER,inviter_id INTEGER,created_at TEXT)")
+        await db.execute("CREATE TABLE IF NOT EXISTS referral_rewards(inviter_id INTEGER,invited_id INTEGER UNIQUE,guild_id INTEGER,created_at TEXT)")
+        await db.execute("CREATE TABLE IF NOT EXISTS member_history(guild_id INTEGER,user_id INTEGER,joined_at TEXT,PRIMARY KEY(guild_id,user_id))")
+        await db.execute("CREATE TABLE IF NOT EXISTS purchase_cooldowns(user_id INTEGER PRIMARY KEY,last_purchase TEXT)")
+        await db.execute("CREATE TABLE IF NOT EXISTS promo_codes(name TEXT PRIMARY KEY COLLATE NOCASE,discount INTEGER NOT NULL,expires_at TEXT NOT NULL,created_by INTEGER,created_at TEXT NOT NULL)")
+        await db.execute("CREATE TABLE IF NOT EXISTS order_promos(order_id INTEGER PRIMARY KEY,code TEXT,discount INTEGER)")
+        for col, definition in (("guild_id","INTEGER"),("status","TEXT DEFAULT 'open'"),("cashback_cost","INTEGER DEFAULT 0"),("closed_at","TEXT")):
+            try: await db.execute(f"ALTER TABLE orders ADD COLUMN {col} {definition}")
+            except aiosqlite.OperationalError: pass
         await db.commit()
 
-    if not getattr(bot, "_synced", False):
+    if not getattr(bot, "_views_registered", False):
         bot.add_view(BuyPanelView())
         bot.add_view(ReviewPanelView())
-        await bot.tree.sync()
-        bot._synced = True
+        bot.add_view(ReferralPanel())
+        bot.add_view(CheckBalanceView())
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute("SELECT id,name,price FROM cashback_products ORDER BY id")
+            cashback_products = await cur.fetchall()
+        if cashback_products:
+            bot.add_view(CashbackShopView(cashback_products))
+        bot._views_registered = True
 
+    # Синхронизируем команды непосредственно с каждым сервером:
+    # guild-команды появляются практически сразу, в отличие от глобальных.
+    for guild in bot.guilds:
+        try:
+            bot.tree.copy_global_to(guild=guild)
+            synced = await bot.tree.sync(guild=guild)
+            print(f"Синхронизировано команд для сервера {guild.name} ({guild.id}): {len(synced)}")
+        except Exception as exc:
+            print(f"Ошибка синхронизации команд сервера {guild.id}: {type(exc).__name__}: {exc}")
+
+    # Дополнительно публикуем глобальную версию для других серверов.
+    try:
+        synced_global = await bot.tree.sync()
+        print(f"Глобально синхронизировано команд: {len(synced_global)}")
+    except Exception as exc:
+        print(f"Ошибка глобальной синхронизации команд: {type(exc).__name__}: {exc}")
+
+    for guild in bot.guilds:
+        try:
+            invites = await guild.invites()
+            _invite_cache[guild.id] = {i.code: (i.uses or 0) for i in invites}
+        except discord.HTTPException:
+            _invite_cache[guild.id] = {}
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.executemany(
+                "INSERT OR IGNORE INTO member_history(guild_id,user_id,joined_at) VALUES(?,?,?)",
+                [(guild.id, m.id, datetime.now(timezone.utc).isoformat()) for m in guild.members]
+            )
+            await db.commit()
+        await refresh_voice_stats(guild)
     print(f"ZloZon запущен как {bot.user} (ID: {bot.user.id})")
 
 
@@ -700,7 +1028,186 @@ async def helpzl(interaction: discord.Interaction):
     embed.add_field(name="Товары", value="`/add name quantity price` — добавить товар\n`/del name` — удалить товар", inline=False)
     embed.add_field(name="Заявки и отзывы", value="`/zayvka channel_link` — выбрать канал заявок\n`/delcomment review_id` — удалить комментарий\n`/delotz review_id` — удалить отзыв целиком", inline=False)
     embed.add_field(name="Настройки", value="`/addrules role` — выдать роль новым участникам\n`/helpzl` — эта справка", inline=False)
+    embed.add_field(name="Кешбек и рефералы", value="`/ref` — реферальная панель\n`/shopkes` — магазин кешбека\n`/addkes` — добавить товар\n`/givekes` — выдать кешбек\n`/delkes` — удалить товар из кешбек-магазина\n`/unkes` — списать кешбек\n`/bal` — мой баланс\n`/checkbal channel_link` — панель проверки баланса\n`/pods role percent` — кешбек роли (до 8%)\n`/addpromo` и `/delpromo` — промокоды\n`/statrefadm` — канал логов", inline=False)
+    embed.add_field(name="Сервер и статистика", value="`/hi` — приветствия\n`/bb` — прощания\n`/stat` — статистика участников\n`/statsell` — закрытые сделки\n`/reviewforum` — форум отзывов", inline=False)
     embed.set_footer(text="Настройки доступны модераторам с правом «Управлять сервером».")
     await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+async def resolve_channel(interaction, link, expected=None):
+    cid=channel_id_from_link(link)
+    if not cid: return None
+    try: ch=await bot.fetch_channel(cid)
+    except discord.HTTPException: return None
+    if expected and not isinstance(ch,expected): return None
+    return ch
+
+@bot.tree.command(name="ref",description="Опубликовать панель реферальной программы")
+async def ref_cmd(interaction:discord.Interaction, channel_link:str):
+    if not await manager_check(interaction): return
+    ch=await resolve_channel(interaction,channel_link,discord.TextChannel)
+    if not ch: await interaction.response.send_message("Не удалось найти текстовый канал по ссылке.",ephemeral=True); return
+    await ch.send(embed=discord.Embed(title="🔗 Реферальная программа ZloZon",description="Приглашай новых участников по своей ссылке и получай **5 000 кешбека** за каждого нового приглашённого!",color=discord.Color.purple()),view=ReferralPanel())
+    await interaction.response.send_message(f"Реферальная панель опубликована в {ch.mention}.",ephemeral=True)
+
+@bot.tree.command(name="shopkes",description="Опубликовать магазин за кешбек")
+async def shopkes(interaction:discord.Interaction,channel_link:str):
+    if not await manager_check(interaction): return
+    ch=await resolve_channel(interaction,channel_link,discord.TextChannel)
+    if not ch: await interaction.response.send_message("Не удалось найти текстовый канал.",ephemeral=True); return
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur=await db.execute("SELECT id,name,price FROM cashback_products ORDER BY id"); products=await cur.fetchall()
+    await ch.send(embed=discord.Embed(title="💰 Магазин кешбека",description="Выбирай товар, указывай количество и подтверждай покупку. Баланс можно посмотреть командой /bal.",color=discord.Color.gold()),view=CashbackShopView(products))
+    await interaction.response.send_message(f"Магазин кешбека опубликован в {ch.mention}.",ephemeral=True)
+
+@bot.tree.command(name="addkes",description="Добавить товар в магазин кешбека")
+async def addkes(interaction:discord.Interaction,name:str,price:app_commands.Range[int,1,2000000000]):
+    if not await manager_check(interaction): return
+    try:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("INSERT INTO cashback_products(name,price) VALUES(?,?)",(name.strip(),price)); await db.commit()
+    except aiosqlite.IntegrityError:
+        await interaction.response.send_message("Такой товар уже есть.",ephemeral=True); return
+    await interaction.response.send_message(f"Добавлен товар **{name}** за **{money(price)} кешбека**.",ephemeral=True)
+
+@bot.tree.command(name="givekes",description="Выдать кешбек участнику")
+async def givekes(interaction:discord.Interaction,member:discord.Member,amount:app_commands.Range[int,1,2000000000]):
+    if not await manager_check(interaction): return
+    bal=await change_balance(member.id,amount,"Ручное начисление",interaction.user.id)
+    await interaction.response.send_message(f"Выдано {money(amount)}. Баланс {member.mention}: {money(bal)}.",ephemeral=True)
+
+@bot.tree.command(name="delkes",description="Удалить товар из магазина кешбека")
+async def delkes(interaction:discord.Interaction,name:str):
+    if not await manager_check(interaction): return
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur=await db.execute("DELETE FROM cashback_products WHERE name=? COLLATE NOCASE",(name.strip(),))
+        await db.commit()
+    await interaction.response.send_message("Товар удалён." if cur.rowcount else "Товар не найден.",ephemeral=True)
+
+@bot.tree.command(name="unkes",description="Списать кешбек у участника")
+async def unkes(interaction:discord.Interaction,member:discord.Member,amount:app_commands.Range[int,1,2000000000]):
+    if not await manager_check(interaction): return
+    old=await get_balance(member.id); bal=await change_balance(member.id,-amount,"Списание кешбека модератором",interaction.user.id)
+    await interaction.response.send_message(f"Списано {money(min(old,amount))}. Баланс {member.mention}: {money(bal)}.",ephemeral=True)
+
+@bot.tree.command(name="statrefadm",description="Выбрать канал логов реферального кешбека")
+async def statrefadm(interaction:discord.Interaction,channel_link:str):
+    if not await manager_check(interaction): return
+    ch=await resolve_channel(interaction,channel_link,discord.TextChannel)
+    if not ch: await interaction.response.send_message("Не удалось найти текстовый канал.",ephemeral=True); return
+    async with aiosqlite.connect(DB_PATH) as db: await set_setting(db,f"ref_log:{interaction.guild_id}",str(ch.id))
+    await interaction.response.send_message(f"Канал логов кешбека: {ch.mention}.",ephemeral=True)
+
+@bot.tree.command(name="hi",description="Выбрать канал приветствий")
+async def hi_cmd(interaction:discord.Interaction,channel_link:str):
+    if not await manager_check(interaction): return
+    ch=await resolve_channel(interaction,channel_link,discord.TextChannel)
+    if not ch: await interaction.response.send_message("Не удалось найти текстовый канал.",ephemeral=True); return
+    async with aiosqlite.connect(DB_PATH) as db: await set_setting(db,f"hi_channel:{interaction.guild_id}",str(ch.id))
+    await interaction.response.send_message(f"Канал приветствий: {ch.mention}.",ephemeral=True)
+
+@bot.tree.command(name="bb",description="Выбрать канал прощаний")
+async def bb_cmd(interaction:discord.Interaction,channel_link:str):
+    if not await manager_check(interaction): return
+    ch=await resolve_channel(interaction,channel_link,discord.TextChannel)
+    if not ch: await interaction.response.send_message("Не удалось найти текстовый канал.",ephemeral=True); return
+    async with aiosqlite.connect(DB_PATH) as db: await set_setting(db,f"bb_channel:{interaction.guild_id}",str(ch.id))
+    await interaction.response.send_message(f"Канал прощаний: {ch.mention}.",ephemeral=True)
+
+@bot.tree.command(name="stat",description="Выбрать голосовой канал статистики участников")
+async def stat_cmd(interaction:discord.Interaction,channel_link:str):
+    if not await manager_check(interaction): return
+    ch=await resolve_channel(interaction,channel_link,discord.VoiceChannel)
+    if not ch: await interaction.response.send_message("Укажи ссылку на голосовой канал.",ephemeral=True); return
+    async with aiosqlite.connect(DB_PATH) as db: await set_setting(db,f"stat_voice:{interaction.guild_id}",str(ch.id))
+    await refresh_voice_stats(interaction.guild); await interaction.response.send_message("Статистика участников настроена.",ephemeral=True)
+
+@bot.tree.command(name="statsell",description="Выбрать голосовой канал статистики закрытых сделок")
+async def statsell_cmd(interaction:discord.Interaction,channel_link:str):
+    if not await manager_check(interaction): return
+    ch=await resolve_channel(interaction,channel_link,discord.VoiceChannel)
+    if not ch: await interaction.response.send_message("Укажи ссылку на голосовой канал.",ephemeral=True); return
+    async with aiosqlite.connect(DB_PATH) as db: await set_setting(db,f"statsell_voice:{interaction.guild_id}",str(ch.id))
+    await refresh_voice_stats(interaction.guild); await interaction.response.send_message("Статистика сделок настроена.",ephemeral=True)
+
+@bot.tree.command(name="reviewforum",description="Выбрать форум для публикации отзывов")
+async def reviewforum(interaction:discord.Interaction,channel_link:str):
+    if not await manager_check(interaction): return
+    ch=await resolve_channel(interaction,channel_link,discord.ForumChannel)
+    if not ch: await interaction.response.send_message("Укажи ссылку на форум-канал Discord.",ephemeral=True); return
+    async with aiosqlite.connect(DB_PATH) as db: await set_setting(db,f"review_forum:{interaction.guild_id}",str(ch.id))
+    await interaction.response.send_message(f"Отзывы будут публиковаться на форуме {ch.mention}.",ephemeral=True)
+
+@bot.tree.command(name="checkbal", description="Опубликовать кнопку проверки баланса в чате")
+@app_commands.describe(channel_link="Ссылка на текстовый канал")
+async def checkbal(interaction: discord.Interaction, channel_link: str):
+    if not await manager_check(interaction): return
+    ch = await resolve_channel(interaction, channel_link, discord.TextChannel)
+    if not ch:
+        await interaction.response.send_message("Не удалось найти текстовый канал по ссылке.", ephemeral=True)
+        return
+    embed = discord.Embed(
+        title="💰 Баланс кешбека ZloZon",
+        description="Нажми кнопку ниже, чтобы приватно посмотреть свой текущий баланс кешбека.",
+        color=discord.Color.purple(),
+    )
+    await ch.send(embed=embed, view=CheckBalanceView())
+    await interaction.response.send_message(f"Панель проверки баланса опубликована в {ch.mention}.", ephemeral=True)
+
+
+@bot.tree.command(name="pods", description="Установить процент кешбека для роли подписки (до 8%)")
+@app_commands.describe(role="Роль подписки", percent="Процент кешбека за закрытую сделку: от 1 до 8")
+async def pods(interaction: discord.Interaction, role: discord.Role, percent: app_commands.Range[int, 1, 8]):
+    if not await manager_check(interaction): return
+    if role.is_default() or role.managed:
+        await interaction.response.send_message("Выбери обычную роль сервера, не @everyone и не интеграционную роль.", ephemeral=True)
+        return
+    if interaction.guild and role >= interaction.guild.me.top_role:
+        await interaction.response.send_message("Подними роль бота выше этой роли в настройках ролей сервера.", ephemeral=True)
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT INTO role_cashback(role_id,guild_id,percent) VALUES(?,?,?) "
+            "ON CONFLICT(role_id) DO UPDATE SET guild_id=excluded.guild_id,percent=excluded.percent",
+            (role.id, interaction.guild_id, percent),
+        )
+        await db.commit()
+    await interaction.response.send_message(
+        f"Роль {role.mention} настроена: **{percent}% кешбека** за обычные покупки после закрытия сделки. "
+        "Если у участника несколько настроенных ролей, применяется наибольший процент.",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="bal",description="Посмотреть свой баланс кешбека")
+async def bal(interaction:discord.Interaction):
+    await interaction.response.send_message(f"💰 Твой баланс: **{money(await get_balance(interaction.user.id))} кешбека**",ephemeral=True)
+
+
+@bot.tree.command(name="addpromo", description="Создать промокод со скидкой")
+@app_commands.describe(name="Название промокода", duration="Срок действия: например 2d или 30m", discount="Скидка в процентах")
+async def addpromo(interaction: discord.Interaction, name: str, duration: str, discount: app_commands.Range[int, 1, 100]):
+    if not await manager_check(interaction): return
+    match = re.fullmatch(r"\s*(\d+)\s*([dm])\s*", duration.lower())
+    if not match or int(match.group(1)) < 1:
+        await interaction.response.send_message("Срок укажи в формате 2d (дни) или 30m (минуты).", ephemeral=True); return
+    amount, unit = int(match.group(1)), match.group(2)
+    delta = timedelta(days=amount) if unit == "d" else timedelta(minutes=amount)
+    expires = (datetime.now(timezone.utc) + delta).isoformat()
+    try:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("INSERT INTO promo_codes(name,discount,expires_at,created_by,created_at) VALUES(?,?,?,?,?)", (name.strip(), discount, expires, interaction.user.id, datetime.now(timezone.utc).isoformat()))
+            await db.commit()
+    except aiosqlite.IntegrityError:
+        await interaction.response.send_message("Промокод с таким названием уже существует.", ephemeral=True); return
+    await interaction.response.send_message(f"Промокод **{name}** создан: скидка **{discount}%**, действует до <t:{int(datetime.fromisoformat(expires).timestamp())}:F>.", ephemeral=True)
+
+@bot.tree.command(name="delpromo", description="Удалить промокод")
+async def delpromo(interaction: discord.Interaction, name: str):
+    if not await manager_check(interaction): return
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("DELETE FROM promo_codes WHERE name=? COLLATE NOCASE", (name.strip(),))
+        await db.commit()
+    await interaction.response.send_message("Промокод удалён." if cur.rowcount else "Промокод не найден.", ephemeral=True)
 
 bot.run(TOKEN)
